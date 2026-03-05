@@ -399,7 +399,7 @@
 #                 # User wants to change, ask for new datetime (ask for timezone and country)
 #                 return {
 #                     'next_state': ContactFormState.COLLECTING_DATETIME.value,
-#                     'response': "No problem! When would be the best time for our team to reach out? Please include your timezone and country. For example: 'Tomorrow 3 PM IST India' or 'Monday 10 AM EST USA'",
+#                     'response': "No problem! When would be the best time for our team to reach out? ",
 #                     'form_data': form_data
 #                 }
 #             else:
@@ -467,7 +467,7 @@
 #             if not parsed_datetime:
 #                 return {
 #                     'next_state': form_state,
-#                     'response': "Please provide when you're available along with your timezone and country. For example: 'Tomorrow 3 PM IST India' or 'Monday 10 AM EST USA'",
+#                     'response': "Please provide when you're available ",
 #                     'form_data': form_data
 #                 }
             
@@ -530,6 +530,7 @@ from utils.validators import validate_email, validate_phone, validate_datetime, 
 from database.mongodb_client import MongoDBClient
 from langchain_openai import ChatOpenAI
 from config import config
+from utils.cache import consent_cache, _consent_lock, normalize_query
 
 logger = logging.getLogger(__name__)
 
@@ -557,9 +558,11 @@ class ContactFormHandler:
         Detect if user wants to cancel/abandon the current form flow,
         or is asking something completely unrelated (topic change).
         
+        The bot should NEVER trap a user.  If they change topic, let them go.
+        
         Args:
             user_input: User's natural language response
-            current_state: Current form state name (e.g. 'COLLECTING_DATETIME')
+            current_state: Current form state name
             
         Returns:
             True if user wants to exit the form, False to continue the form flow
@@ -579,30 +582,23 @@ class ContactFormHandler:
         # Use LLM for ambiguous cases (topic changes like "tell me about yourself")
         try:
             llm = ContactFormHandler.get_llm()
-            prompt = f"""You are analyzing whether a user wants to CONTINUE providing information for a form, or wants to EXIT/CANCEL and ask something else.
+            prompt = f"""The bot is in the middle of a scheduling/contact form (state: {current_state}).
+The user just said: "{user_input}"
 
-The user is currently in a form step: {current_state}
-User's message: "{user_input}"
+Is this message a DIRECT answer to the form question, or is the user asking/saying something UNRELATED?
 
-Context: The bot was asking the user for scheduling/contact information (like datetime, timezone, name, email, phone, or yes/no consent). The user responded with the message above.
+CONTINUE — the message directly answers the form step:
+  • a date/time ("tomorrow 3pm", "Monday morning", "next week")
+  • an email, phone number, or name
+  • a yes/no/consent answer ("yes", "sure", "no", "ok")
+  • "keep it" / "change it" / "reschedule" (schedule decision)
+  • any short affirmation or form-related value
 
-Determine if the user:
-- CONTINUE: The message is a genuine attempt to answer the form question (providing a date, time, name, email, phone, or answering yes/no)
-- EXIT: The user wants to cancel, skip, leave the form, OR is asking a completely unrelated question/topic that has nothing to do with the form
-
-Examples of EXIT:
-- "tell me about yourself" (unrelated topic)
-- "what services do you offer" (unrelated topic)
-- "I want to know about mobile apps" (unrelated topic)
-- "leave it" (cancellation)
-- "how much does it cost" (unrelated topic)
-
-Examples of CONTINUE:
-- "tomorrow 3pm IST" (providing datetime)
-- "john@email.com" (providing email)
-- "yes" / "sure" (consent)
-- "+91 9876543210" (providing phone)
-- "Monday morning" (providing datetime)
+EXIT — the message is about a DIFFERENT topic or cancels the form:
+  • asking a question about the company ("where is your company", "what do you do")
+  • asking about services, pricing, tech, features
+  • any question or statement unrelated to providing contact/scheduling info
+  • explicit cancellation ("forget it", "leave it")
 
 Respond with ONLY: CONTINUE or EXIT"""
 
@@ -620,13 +616,24 @@ Respond with ONLY: CONTINUE or EXIT"""
     def understand_consent(user_input: str) -> str:
         """
         Use LLM to understand if user is giving consent (yes/no).
-        
+
+        Results are cached by normalised input (LRU, unbounded TTL) because
+        "yes", "sure", "no thanks" etc. always map to the same answer.
+
         Args:
             user_input: User's natural language response
-            
+
         Returns:
             'yes', 'no', or 'unclear'
         """
+        # --- cache read ---
+        cache_key = ("consent", normalize_query(user_input))
+        with _consent_lock:
+            cached = consent_cache.get(cache_key)
+        if cached is not None:
+            logger.debug(f"Consent cache HIT: '{user_input}' → {cached}")
+            return cached
+
         try:
             llm = ContactFormHandler.get_llm()
             prompt = f"""You are analyzing a user's response to determine if they are giving consent to be contacted or to proceed.
@@ -645,17 +652,24 @@ Important: Lean towards YES if the user seems even mildly positive. Only use UNC
 Respond with ONLY: YES, NO, or UNCLEAR"""
 
             response = llm.invoke(prompt)
-            result = response.content.strip().upper() if hasattr(response, 'content') else str(response).strip().upper()
-            
-            if 'YES' in result:
-                return 'yes'
-            elif 'NO' in result:
-                return 'no'
+            result_text = response.content.strip().upper() if hasattr(response, 'content') else str(response).strip().upper()
+
+            if 'YES' in result_text:
+                result = 'yes'
+            elif 'NO' in result_text:
+                result = 'no'
             else:
-                return 'unclear'
+                result = 'unclear'
+
+            # --- cache write ---
+            with _consent_lock:
+                consent_cache[cache_key] = result
+
+            return result
+
         except Exception as e:
             logger.error(f"Error understanding consent: {e}")
-            # Fallback to simple check
+            # Fallback to simple keyword check
             user_lower = user_input.lower().strip()
             if any(word in user_lower for word in ['yes', 'sure', 'ok', 'okay', 'yeah', 'please', 'go ahead']):
                 return 'yes'
@@ -667,13 +681,24 @@ Respond with ONLY: YES, NO, or UNCLEAR"""
     def understand_schedule_change(user_input: str) -> str:
         """
         Use LLM to understand if user wants to keep or change existing schedule.
-        
+
+        Results are cached by normalised input (shared consent_cache, LRU)
+        because "keep it", "change it" etc. always produce the same answer.
+
         Args:
             user_input: User's natural language response
-            
+
         Returns:
             'keep', 'change', or 'unclear'
         """
+        # --- cache read ---
+        cache_key = ("schedule_change", normalize_query(user_input))
+        with _consent_lock:
+            cached = consent_cache.get(cache_key)
+        if cached is not None:
+            logger.debug(f"Schedule-change cache HIT: '{user_input}' → {cached}")
+            return cached
+
         try:
             llm = ContactFormHandler.get_llm()
             prompt = f"""You are analyzing a user's response to determine if they want to keep their existing scheduled time or change it.
@@ -690,17 +715,24 @@ Classify the response as:
 Respond with ONLY: KEEP, CHANGE, or UNCLEAR"""
 
             response = llm.invoke(prompt)
-            result = response.content.strip().upper() if hasattr(response, 'content') else str(response).strip().upper()
-            
-            if 'KEEP' in result:
-                return 'keep'
-            elif 'CHANGE' in result:
-                return 'change'
+            result_text = response.content.strip().upper() if hasattr(response, 'content') else str(response).strip().upper()
+
+            if 'KEEP' in result_text:
+                result = 'keep'
+            elif 'CHANGE' in result_text:
+                result = 'change'
             else:
-                return 'unclear'
+                result = 'unclear'
+
+            # --- cache write ---
+            with _consent_lock:
+                consent_cache[cache_key] = result
+
+            return result
+
         except Exception as e:
             logger.error(f"Error understanding schedule change: {e}")
-            # Fallback to simple check
+            # Fallback to simple keyword check
             user_lower = user_input.lower().strip()
             if any(word in user_lower for word in ['change', 'different', 'new', 'reschedule', 'update', 'modify']):
                 return 'change'
@@ -840,7 +872,7 @@ Examples:
         if is_explicit_request:
             # User explicitly asked to be contacted - ask for availability directly
             # (user details should already be collected in initial flow)
-            return "Great! I'll connect you with our team. When would be the best time for them to reach out? Please include your timezone and country. For example: 'Tomorrow 3 PM IST India' or 'Monday 10 AM EST USA'"
+            return "Great! I'll connect you with our team. When would be the best time for them to reach out?"
         else:
             # RAG fallback - no information found, ask for consent first
             return f"""I don't have specific information about that in our current documents. However, I'd be happy to connect you with our team who can provide detailed assistance with your question about: "{original_query}"
@@ -939,7 +971,7 @@ Would you like us to contact you?"""
                     # No existing schedule, ask for availability
                     return {
                         'next_state': ContactFormState.COLLECTING_DATETIME.value,
-                        'response': "Great! When would be the best time for our team to reach out? Please include your timezone and country. For example: 'Tomorrow 3 PM IST India' or 'Monday 10 AM EST USA'",
+                        'response': "Great! When would be the best time for our team to reach out?",
                         'form_data': form_data
                     }
             elif consent == 'no':
@@ -966,9 +998,9 @@ Would you like us to contact you?"""
                     try:
                         request_id = mongodb_client.create_contact_request(
                             session_id=session_id,
-                            name=form_data['name'],
-                            email=form_data['email'],
-                            mobile=form_data['mobile'],
+                            name=form_data.get('name', 'Not provided'),
+                            email=form_data.get('email', 'Not provided'),
+                            mobile=form_data.get('mobile', 'Not provided'),
                             preferred_datetime=form_data['preferred_datetime'],
                             timezone=form_data['timezone'],
                             original_query=form_data.get('original_query', 'Not specified'),
@@ -988,7 +1020,7 @@ Would you like us to contact you?"""
                 # User wants to change, ask for new datetime (ask for timezone and country)
                 return {
                     'next_state': ContactFormState.COLLECTING_DATETIME.value,
-                    'response': "No problem! When would be the best time for our team to reach out? Please include your timezone and country. For example: 'Tomorrow 3 PM IST India' or 'Monday 10 AM EST USA'",
+                    'response': "No problem! When would be the best time for our team to reach out?",
                     'form_data': form_data
                 }
             else:
@@ -1043,7 +1075,7 @@ Would you like us to contact you?"""
             form_data['mobile'] = user_input
             return {
                 'next_state': ContactFormState.COLLECTING_DATETIME.value,
-                'response': "Got it! When would you prefer us to contact you? Please include your timezone and country. For example: 'Tomorrow 3 PM IST India' or 'Monday 10 AM EST USA'",
+                'response': "Got it! When would you prefer us to contact you?",
                 'form_data': form_data
             }
         
@@ -1056,7 +1088,7 @@ Would you like us to contact you?"""
             if not parsed_datetime:
                 return {
                     'next_state': form_state,
-                    'response': "Please provide when you're available along with your timezone and country. For example: 'Tomorrow 3 PM IST India' or 'Monday 10 AM EST USA'",
+                    'response': "Please provide your availability.",
                     'form_data': form_data
                 }
             
@@ -1069,9 +1101,9 @@ Would you like us to contact you?"""
                 try:
                     request_id = mongodb_client.create_contact_request(
                         session_id=session_id,
-                        name=form_data['name'],
-                        email=form_data['email'],
-                        mobile=form_data['mobile'],
+                        name=form_data.get('name', 'Not provided'),
+                        email=form_data.get('email', 'Not provided'),
+                        mobile=form_data.get('mobile', 'Not provided'),
                         preferred_datetime=form_data['preferred_datetime'],
                         timezone=form_data['timezone'],
                         original_query=form_data.get('original_query', 'Not specified'),

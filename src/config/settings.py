@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     redis_db: int = 0
     redis_password: Optional[str] = None
     redis_decode_responses: bool = True
+    redis_cache_db: int = 2  # Separate DB for cache (DB 0 = sessions, DB 2 = cache)
     
     # ChromaDB Configuration
     chromadb_persist_directory: str = "./chroma_db"

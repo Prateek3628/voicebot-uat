@@ -258,12 +258,15 @@ Async chatbot orchestrator for parallel processing pipeline.
 Coordinates intent, RAG, response generation, and TTS in parallel.
 """
 import asyncio
+import hashlib
 import logging
+import threading
 from typing import Dict, Any, Optional, Tuple
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 from langchain_openai import ChatOpenAI
+from cachetools import TTLCache
 
 from core.agent_async import AsyncChatbotAgent, IntentType, get_async_agent
 from core.session_manager import SessionManager, session_manager
@@ -276,6 +279,20 @@ logger = logging.getLogger(__name__)
 
 # Thread pool for LLM calls
 _enquiry_executor = ThreadPoolExecutor(max_workers=2)
+
+# ---------------------------------------------------------------------------
+# Cache for _has_project_context_in_history
+# Key: (session_id, history_hash, normalised_user_input)
+# TTL: 2 minutes — short because history changes frequently within a session
+# ---------------------------------------------------------------------------
+_project_ctx_cache: TTLCache = TTLCache(maxsize=128, ttl=120)
+_project_ctx_lock = threading.Lock()
+
+
+def _history_hash(history: list) -> str:
+    """Return a short hash of the serialised conversation history list."""
+    raw = str([(e.get('role', ''), e.get('message', '')) for e in history])
+    return hashlib.sha256(raw.encode()).hexdigest()[:12]
 
 
 class AsyncChatBot:
@@ -317,7 +334,7 @@ class AsyncChatBot:
         Returns: (session_id, welcome_message)
         """
         session_id = self.session_manager.create_session()
-        welcome = "Hello! Welcome to TechGropse, I'm Anup, your virtual assistant. What's your name?"
+        welcome = "Hello! Welcome to TechGropse. I'm Anup, your virtual assistant. How can I help you today?"
         
         # Save welcome message to history so it appears in the MongoDB conversation log
         try:
@@ -393,21 +410,14 @@ class AsyncChatBot:
             # Handle contact form flow (not parallelized - sequential state machine)
             if form_state != ContactFormState.IDLE.value:
                 # --- Escape hatch: detect cancel / topic change ---
-                # Before routing to the form handler, check if the user wants
-                # to abandon the form or is asking something unrelated.
-                # This prevents users getting trapped in form states.
-                escapable_states = {
-                    ContactFormState.ASKING_CONSENT.value,
-                    ContactFormState.ASKING_SCHEDULE_CHANGE.value,
-                    ContactFormState.COLLECTING_DATETIME.value,
-                }
-                if form_state in escapable_states:
-                    wants_exit = ContactFormHandler.detect_form_cancellation(user_input, form_state)
-                    if wants_exit:
-                        logger.info(f"[{session_id}] User cancelled form flow from state {form_state}")
-                        self.session_manager.set_contact_form_state(session_id, ContactFormState.IDLE.value)
-                        form_state = ContactFormState.IDLE.value
-                        # Fall through to normal processing below
+                # The bot should NEVER trap the user. If they ask something
+                # unrelated, answer it. Form states are soft — not hard gates.
+                wants_exit = ContactFormHandler.detect_form_cancellation(user_input, form_state)
+                if wants_exit:
+                    logger.info(f"[{session_id}] User left form flow (state={form_state}), processing normally")
+                    self.session_manager.set_contact_form_state(session_id, ContactFormState.IDLE.value)
+                    form_state = ContactFormState.IDLE.value
+                    # Fall through to normal processing below
                 
                 # If still in form state (user did NOT cancel), route to form handler
                 if form_state != ContactFormState.IDLE.value:
@@ -463,7 +473,7 @@ class AsyncChatBot:
                         self.session_manager.set_contact_form_state(
                             session_id, ContactFormState.COLLECTING_DATETIME.value
                         )
-                        response = "Great! When would be the best time for our team to reach out? Please include your timezone and country. For example: 'Tomorrow 3 PM IST India' or 'Monday 10 AM EST USA'"
+                        response = "Great! When would be the best time for our team to reach out?"
                     
                     try:
                         self.session_manager.append_message_to_history(session_id, 'bot', response)
@@ -550,7 +560,7 @@ class AsyncChatBot:
                     self.session_manager.set_contact_form_state(
                         session_id, ContactFormState.COLLECTING_DATETIME.value
                     )
-                    response = "Great! I'll connect you with our team. When would be the best time for them to reach out? Please include your timezone and country. For example: 'Tomorrow 3 PM IST India' or 'Monday 10 AM EST USA'"
+                    response = "Great! I'll connect you with our team. When would be the best time for them to reach out?"
                 
                 # Update result with the actual response
                 result['response'] = response
@@ -661,27 +671,48 @@ Response:"""
         """
         Check if the user has already discussed project details in this session.
         Uses LLM to read conversation history and decide if project context exists.
-        
+
+        Caching strategy
+        ────────────────
+        The result is cached by (session_id, history_hash, normalised_user_input)
+        with a 2-minute TTL.  The history_hash changes whenever a new message is
+        appended, so stale cache entries are naturally invalidated on the next
+        turn.  This eliminates the LLM round-trip (~300-500 ms) on identical
+        back-to-back calls within the same turn.
+
         Args:
             session_id: Session identifier
             user_input: The current user message
-            
+
         Returns:
-            True if project details were already discussed, False if this is a fresh enquiry
+            True if project details were already discussed, False if fresh enquiry
         """
         try:
             # Get last 6 pairs (12 messages) of conversation history
             history = self.session_manager.get_session_history(session_id, limit=12)
-            
+
             if not history or len(history) < 2:
                 return False
-            
+
+            # --- cache read ---
+            h_hash = _history_hash(history)
+            norm_input = user_input.lower().strip()
+            cache_key = (session_id, h_hash, norm_input)
+            with _project_ctx_lock:
+                cached_result = _project_ctx_cache.get(cache_key)
+            if cached_result is not None:
+                logger.debug(
+                    f"Project-context cache HIT for session {session_id[:8]}… "
+                    f"→ {cached_result}"
+                )
+                return cached_result
+
             # Format history for LLM
             history_text = ""
             for entry in history:
                 role = "User" if entry.get('role') == 'user' else "Anup"
                 history_text += f"{role}: {entry.get('message', '')}\n"
-            
+
             prompt = f"""Analyze this conversation history between a user and Anup (TechGropse's assistant).
 
 Conversation history:
@@ -702,13 +733,18 @@ Respond with ONLY: YES or NO"""
                 _enquiry_executor,
                 lambda: self.enquiry_llm.invoke(prompt)
             )
-            
+
             answer = response.content.strip().upper() if hasattr(response, 'content') else str(response).strip().upper()
-            
+
             result = 'YES' in answer
             logger.info(f"Project context in history check: {result} (answer: {answer})")
+
+            # --- cache write ---
+            with _project_ctx_lock:
+                _project_ctx_cache[cache_key] = result
+
             return result
-            
+
         except Exception as e:
             logger.error(f"Error checking project context in history: {e}")
             return False
@@ -876,7 +912,7 @@ Respond with ONLY: PROJECT_DETAILS or SWITCHED_TOPIC"""
                     self.session_manager.set_contact_form_state(
                         session_id, ContactFormState.COLLECTING_DATETIME.value
                     )
-                    response = "Great! I'll connect you with our team. When would be the best time for them to reach out? Please include your timezone and country."
+                    response = "Great! I'll connect you with our team. When would be the best time for them to reach out?"
                     result['response'] = response
                 
                 return result

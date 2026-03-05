@@ -3,6 +3,7 @@ ChromaDB client for vector storage and retrieval operations.
 """
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 import uuid
@@ -14,6 +15,8 @@ from langchain_core.documents import Document
 from langchain_huggingface import HuggingFaceEmbeddings
 
 from config import config
+from utils.cache import embedding_cache, _embedding_lock, normalize_query
+from utils.redis_cache import get_cache_service
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +138,8 @@ class ChromaDBClient:
             )
             
             logger.info(f"Successfully added {len(documents)} documents to ChromaDB")
+            # Invalidate the cached count so next search sees the new docs
+            self._count_ts = 0.0
             return True
             
         except Exception as e:
@@ -144,27 +149,50 @@ class ChromaDBClient:
     def search_similar_documents(self, query: str, n_results: int = 3) -> List[Dict[str, Any]]:
         """
         Search for similar documents using vector similarity.
-        
+
+        L1 = in-memory TTLCache (instant, per-process)
+        L2 = Redis  ``rag:{sha256}``  TTL 6 h
+
         Args:
             query: Search query
             n_results: Number of results to return
-            
-        Returns:
-            List of similar documents with metadata
         """
+        from utils.cache import rag_cache, _rag_lock, normalize_query
+
+        cache_key = (normalize_query(query), n_results)
+
+        # --- L1 cache read (in-memory, thread-safe) ---
+        with _rag_lock:
+            cached = rag_cache.get(cache_key)
+        if cached is not None:
+            logger.debug(f"RAG L1 HIT for query: '{query[:60]}'")
+            return cached
+
+        # --- L2 cache read (Redis) ---
+        # Redis key incorporates n_results so different candidate counts don't collide
+        redis_cache = get_cache_service()
+        redis_key_text = f"{query}::n={n_results}"
+        redis_value = redis_cache.get("rag", redis_key_text)
+        if redis_value is not None:
+            logger.debug(f"RAG L2 HIT for query: '{query[:60]}'")
+            # Back-fill L1
+            with _rag_lock:
+                rag_cache[cache_key] = redis_value
+            return redis_value
+
         try:
-            # Generate query embedding
-            query_embedding = self.embeddings.embed_query(query)
-            
+            # --- embed_query with per-query caching ---
+            query_embedding = self._embed_query_cached(query)
+
             # Search in collection
             results = self.collection.query(
                 query_embeddings=[query_embedding],
-                n_results=min(n_results, self.get_collection_count()),
+                n_results=min(n_results, self._get_collection_count_cached()),
                 include=['documents', 'metadatas', 'distances']
             )
-            
+
             # Format results
-            formatted_results = []
+            formatted_results: List[Dict[str, Any]] = []
             if results['documents'] and results['documents'][0]:
                 for i in range(len(results['documents'][0])):
                     formatted_results.append({
@@ -172,27 +200,90 @@ class ChromaDBClient:
                         'metadata': results['metadatas'][0][i],
                         'distance': results['distances'][0][i]
                     })
-            
+
             logger.debug(f"Found {len(formatted_results)} similar documents for query")
+
+            # --- cache write L1 + L2 ---
+            with _rag_lock:
+                rag_cache[cache_key] = formatted_results
+            redis_cache.set("rag", redis_key_text, formatted_results)
+
             return formatted_results
-            
+
         except Exception as e:
             logger.error(f"Error searching documents: {e}")
             return []
-    
+
+    # ------------------------------------------------------------------
+    # Private caching helpers
+    # ------------------------------------------------------------------
+
+    def _embed_query_cached(self, query: str) -> List[float]:
+        """
+        Return the embedding vector for *query*, using the module-level
+        embedding_cache to avoid redundant model inference.
+
+        L1 = in-memory TTLCache (instant)
+        L2 = Redis  ``embedding:{sha256}``  no TTL (deterministic)
+        """
+        cache_key = query  # embeddings are deterministic for identical strings
+
+        # --- L1 read (in-memory) ---
+        with _embedding_lock:
+            cached = embedding_cache.get(cache_key)
+        if cached is not None:
+            logger.debug(f"Embedding L1 HIT for: '{query[:60]}'")
+            return cached
+
+        # --- L2 read (Redis) ---
+        redis_cache = get_cache_service()
+        redis_value = redis_cache.get("embedding", query)
+        if redis_value is not None:
+            logger.debug(f"Embedding L2 HIT for: '{query[:60]}'")
+            # Back-fill L1
+            with _embedding_lock:
+                embedding_cache[cache_key] = redis_value
+            return redis_value
+
+        vector = self.embeddings.embed_query(query)
+
+        # --- Write L1 + L2 ---
+        with _embedding_lock:
+            embedding_cache[cache_key] = vector
+        redis_cache.set("embedding", query, vector)
+
+        return vector
+
+    def _get_collection_count_cached(self) -> int:
+        """
+        Return the collection document count.
+
+        The count is stored as a plain instance attribute (_cached_count)
+        and refreshed only when it is stale (older than 5 minutes), which
+        means repeated calls within a session do not round-trip to ChromaDB.
+        """
+        import time
+
+        now = time.monotonic()
+        if not hasattr(self, '_cached_count') or (now - getattr(self, '_count_ts', 0)) > 300:
+            try:
+                self._cached_count: int = self.collection.count()
+            except Exception as e:
+                logger.error(f"Error getting collection count: {e}")
+                self._cached_count = self._cached_count if hasattr(self, '_cached_count') else 0
+            self._count_ts: float = now
+
+        return self._cached_count
+
     def get_collection_count(self) -> int:
         """
         Get the number of documents in the collection.
-        
+
         Returns:
             Document count
         """
-        try:
-            return self.collection.count()
-        except Exception as e:
-            logger.error(f"Error getting collection count: {e}")
-            return 0
-    
+        return self._get_collection_count_cached()
+
     def delete_collection(self) -> bool:
         """
         Delete the entire collection.
@@ -228,6 +319,9 @@ class ChromaDBClient:
                 name=config.chromadb_collection_name,
                 metadata={"description": "Privacy policy document chunks"}
             )
+            # Invalidate the cached count so next search re-fetches
+            self._cached_count = 0
+            self._count_ts = 0.0
             logger.info(f"Created new collection: {config.chromadb_collection_name}")
             return True
         except Exception as e:

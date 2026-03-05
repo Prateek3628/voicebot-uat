@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """
-Text-to-Voice Socket.IO Server for Frontend Integration
-Accepts text queries and streams audio responses to browser
+Text-Only Socket.IO Server for Frontend Integration
+Accepts text/voice queries and returns text responses (no audio generation).
 
 Features:
 - Real-time speech-to-text processing (Whisper)
 - Parallel intent classification + RAG retrieval (AsyncChatBot)
-- Background TTS generation with streaming (AWS Polly)
 - WebSocket for real-time communication
-- Target: 2-3 second total response time
+- Speculative text pre-processing for low-latency responses
 """
 
 import socketio
@@ -21,7 +20,6 @@ import base64
 import io
 from pathlib import Path
 from aiohttp import web
-from typing import Iterator
 from openai import OpenAI
 
 # Load environment variables first
@@ -109,275 +107,6 @@ class SpeechToTextHandler:
 
 
 
-class AWSPollyTTSHandler:
-    """Handles text-to-speech conversion using AWS Polly."""
-
-    def __init__(self):
-        """Initialize AWS Polly TTS handler."""
-        from config import config
-
-        if not config.aws_access_key_id or not config.aws_secret_access_key:
-            raise ValueError(
-                "AWS credentials are required for Polly TTS. "
-                "Please set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in your .env file."
-            )
-
-        try:
-            import boto3
-            from contextlib import closing
-
-            self.polly = boto3.client(
-                'polly',
-                region_name=config.aws_region,
-                aws_access_key_id=config.aws_access_key_id,
-                aws_secret_access_key=config.aws_secret_access_key
-            )
-            self.voice_id = config.polly_voice_id
-            self.output_format = config.polly_output_format
-            self.closing = closing
-
-            self.available_voices = {
-                'male': ['Stephen', 'Joey', 'Justin', 'Matthew', 'Kevin'],
-                'female': ['Kendra', 'Kimberly', 'Ruth', 'Joanna', 'Salli', 'Gregory', 'Ivy', 'Danielle']
-            }
-
-            logger.info(
-                f"✅ AWS Polly TTS initialized "
-                f"(region: {config.aws_region}, voice: {self.voice_id})"
-            )
-
-        except ImportError:
-            raise ImportError("boto3 is required for Polly TTS. Install it with: pip install boto3")
-        except Exception as e:
-            logger.error(f"Failed to initialize AWS Polly client: {e}")
-            raise
-
-    async def text_to_speech_stream(self, text: str):
-        """Convert text to speech using AWS Polly and yield MP3 audio chunks."""
-        start = time.perf_counter()
-
-        try:
-            logger.info(f"🔊 Generating speech with AWS Polly (voice: {self.voice_id})")
-
-            loop = asyncio.get_event_loop()
-            response = await loop.run_in_executor(
-                None,
-                lambda: self.polly.synthesize_speech(
-                    Text=text,
-                    OutputFormat='mp3',
-                    VoiceId=self.voice_id,
-                    Engine='neural'
-                )
-            )
-
-            logger.info(f"Time to get Polly response: {time.perf_counter() - start:.2f}s")
-
-            with self.closing(response['AudioStream']) as stream:
-                chunk_size = 1024
-                first = True
-                while True:
-                    chunk = await loop.run_in_executor(None, stream.read, chunk_size)
-                    if first and chunk:
-                        logger.info(f"Time to first Polly chunk: {time.perf_counter() - start:.2f}s")
-                        first = False
-                    if not chunk:
-                        break
-                    yield chunk
-
-            logger.info(f"✅ AWS Polly TTS completed in {time.perf_counter() - start:.2f}s")
-
-        except Exception as e:
-            logger.error(f"Error in AWS Polly text_to_speech_stream: {e}")
-            raise Exception(f"Text-to-speech error: {str(e)}")
-
-    def set_voice(self, voice_id: str) -> bool:
-        all_voices = self.available_voices['male'] + self.available_voices['female']
-        if voice_id not in all_voices:
-            logger.warning(f"Invalid Polly voice ID: {voice_id}")
-            return False
-        self.voice_id = voice_id
-        logger.info(f"✅ Polly voice changed to: {voice_id}")
-        return True
-
-    def get_available_voices(self) -> dict:
-        return self.available_voices
-
-
-class ElevenLabsTTSHandler:
-    """Handles text-to-speech conversion using ElevenLabs."""
-
-    def __init__(self):
-        """Initialize ElevenLabs TTS handler."""
-        from config import config
-
-        if not config.eleven_labs_api_key:
-            raise ValueError(
-                "ElevenLabs API key is required. "
-                "Please set ELEVEN_LABS_API_KEY in your .env file."
-            )
-
-        try:
-            from elevenlabs.client import ElevenLabs
-
-            self.client = ElevenLabs(api_key=config.eleven_labs_api_key)
-            self.voice_id = config.eleven_labs_voice_id
-            self.model_id = config.eleven_labs_model_id
-            self.output_format = config.eleven_labs_output_format
-
-            # ElevenLabs voices — populated lazily; expose a static list for the
-            # voice-selector UI so the frontend keeps working unchanged.
-            self.available_voices = {
-                'male': [],
-                'female': []
-            }
-
-            logger.info(
-                f"✅ ElevenLabs TTS initialized "
-                f"(voice: {self.voice_id}, model: {self.model_id})"
-            )
-
-        except ImportError:
-            raise ImportError(
-                "elevenlabs package is required. Install it with: pip install elevenlabs"
-            )
-        except Exception as e:
-            logger.error(f"Failed to initialize ElevenLabs client: {e}")
-            raise
-
-    async def text_to_speech_stream(self, text: str):
-        """
-        Convert text to speech using ElevenLabs and yield MP3 audio chunks.
-
-        Args:
-            text: Text to convert to speech
-
-        Yields:
-            Audio chunks as bytes
-        """
-        start = time.perf_counter()
-
-        try:
-            logger.info(f"🔊 Generating speech with ElevenLabs (voice: {self.voice_id})")
-
-            loop = asyncio.get_event_loop()
-
-            # ElevenLabs streaming call — runs in executor to stay non-blocking
-            def _generate():
-                return self.client.text_to_speech.convert(
-                    voice_id=self.voice_id,
-                    text=text,
-                    model_id=self.model_id,
-                    output_format=self.output_format,
-                )
-
-            audio_iterator = await loop.run_in_executor(None, _generate)
-
-            first = True
-            for chunk in audio_iterator:
-                if chunk:
-                    if first:
-                        logger.info(
-                            f"Time to first ElevenLabs chunk: {time.perf_counter() - start:.2f}s"
-                        )
-                        first = False
-                    yield chunk
-
-            logger.info(
-                f"✅ ElevenLabs TTS completed in {time.perf_counter() - start:.2f}s"
-            )
-
-        except Exception as e:
-            logger.error(f"Error in ElevenLabs text_to_speech_stream: {e}")
-            raise Exception(f"Text-to-speech error: {str(e)}")
-
-    def set_voice(self, voice_id: str) -> bool:
-        """
-        Change the active ElevenLabs voice.
-
-        Args:
-            voice_id: ElevenLabs voice ID
-
-        Returns:
-            True if voice was updated
-        """
-        try:
-            self.voice_id = voice_id
-            logger.info(f"✅ ElevenLabs voice changed to: {voice_id}")
-            return True
-        except Exception as e:
-            logger.error(f"Error changing ElevenLabs voice: {e}")
-            return False
-
-    def get_available_voices(self) -> dict:
-        """Return available voices dict (used by frontend voice selector)."""
-        return self.available_voices
-
-
-
-
-
-def create_tts_handler():
-    """Factory to create the appropriate TTS handler based on configuration.
-
-    Priority:
-    - Use `config.tts_engine` if set (lowercased).
-    - Otherwise fall back to `config.tts_provider`.
-    - If neither is set, prefer ElevenLabs when ELEVEN_LABS_API_KEY is present, else Polly.
-    """
-    from config import config
-
-    engine = (getattr(config, 'tts_engine', None) or getattr(config, 'tts_provider', None) or '').lower()
-
-    # Normalise common values
-    if engine in ('elevenlabs', 'eleven', 'eleven_lab', 'eleven-labs'):
-        preferred = 'elevenlabs'
-    elif engine in ('polly', 'aws', 'aws_polly', 'aws-polly'):
-        preferred = 'polly'
-    else:
-        # Auto-detect: prefer ElevenLabs if API key exists, else Polly if AWS creds exist
-        if getattr(config, 'eleven_labs_api_key', None):
-            preferred = 'elevenlabs'
-        elif getattr(config, 'aws_access_key_id', None) and getattr(config, 'aws_secret_access_key', None):
-            preferred = 'polly'
-        else:
-            # Default to ElevenLabs if present, otherwise Polly will raise clear errors
-            preferred = 'elevenlabs'
-
-    logger.info(f"🔧 Selecting TTS engine: requested='{engine}' -> chosen='{preferred}'")
-
-    try:
-        if preferred == 'elevenlabs':
-            handler = ElevenLabsTTSHandler()
-        else:
-            handler = AWSPollyTTSHandler()
-
-        logger.info(f"✅ TTS handler initialized: {preferred}")
-        return handler
-
-    except Exception as e:
-        logger.error(f"Failed to initialize preferred TTS handler ({preferred}): {e}")
-        # Try fallback: if preferred was elevenlabs, try polly, and vice versa
-        try:
-            if preferred == 'elevenlabs':
-                logger.info("🔁 Falling back to AWS Polly TTS handler")
-                handler = AWSPollyTTSHandler()
-            else:
-                logger.info("🔁 Falling back to ElevenLabs TTS handler")
-                handler = ElevenLabsTTSHandler()
-            logger.info("✅ Fallback TTS handler initialized")
-            return handler
-        except Exception as e2:
-            logger.error(f"Both TTS handlers failed to initialize: {e2}")
-            raise
-
-
-# Create the global TTS handler using the factory
-try:
-    tts_handler = create_tts_handler()
-except Exception as e:
-    logger.error(f"TTS initialization failed: {e}")
-    sys.exit(1)
-
 
 # Initialize STT handler
 try:
@@ -391,42 +120,39 @@ except Exception as e:
 # HELPER FUNCTIONS
 # =============================================================================
 
-def is_collecting_info(session_id: str) -> tuple:
+def get_contact_form_info(session_id: str, chatbot) -> dict:
     """
-    Check if we're in the contact form collection flow.
-    Returns (is_collecting, current_field)
+    Check the contact-form state after processing a message.
+    Returns a dict with 'contact_form_state' and 'current_field' if the user
+    is inside the contact/scheduling flow, or None otherwise.
     """
-    from session_manager import session_manager
-    
-    state = session_manager.get_contact_form_state(session_id)
-    
-    if state in [
-        ContactFormState.INITIAL_COLLECTING_NAME.value,
-        'initial_collecting_name'
-    ]:
-        return True, 'name'
-    elif state in [
-        ContactFormState.INITIAL_COLLECTING_EMAIL.value,
-        'initial_collecting_email'
-    ]:
-        return True, 'email'
-    elif state in [
-        ContactFormState.INITIAL_COLLECTING_PHONE.value,
-        'initial_collecting_phone'
-    ]:
-        return True, 'phone'
-    elif state in [
-        ContactFormState.COLLECTING_DATETIME.value,
-        'collecting_datetime'
-    ]:
-        return True, 'datetime'
-    elif state in [
-        ContactFormState.ASKING_CONSENT.value,
-        'asking_consent'
-    ]:
-        return True, 'consent'
-    
-    return False, None
+    state = chatbot.session_manager.get_contact_form_state(session_id)
+
+    ACTIVE_FORM_STATES = {
+        'asking_consent',
+        'asking_schedule_change',
+        'collecting_name',
+        'collecting_email',
+        'collecting_phone',
+        'collecting_datetime',
+        'collecting_timezone',
+    }
+
+    if state not in ACTIVE_FORM_STATES:
+        return None
+
+    field_map = {
+        'collecting_name': 'name',
+        'collecting_email': 'email',
+        'collecting_phone': 'phone',
+        'collecting_datetime': 'datetime',
+        'collecting_timezone': 'timezone',
+    }
+
+    return {
+        'contact_form_state': state,
+        'current_field': field_map.get(state),
+    }
 
 
 # =============================================================================
@@ -462,19 +188,14 @@ async def connect(sid, environ, auth=None):
             'session_id': session_id
         }, room=sid)
         
-        # Send initial greeting asking for name
+        # Send initial greeting
         await sio.emit('text_response', {
             'response': initial_message,
             'message': initial_message,
-            'type': 'initial_greeting',
-            'show_chatbox': True,
-            'current_field': 'name'
+            'type': 'initial_greeting'
         }, room=sid)
         
         logger.info(f"✅ Session {session_id[:8]}... created for client {sid}")
-        
-        # Generate and stream audio for initial greeting
-        await stream_audio_to_client(sid, initial_message)
         
     except Exception as e:
         error_message = str(e)
@@ -518,7 +239,7 @@ async def new_session(sid, data):
     """
     Called by Nest when a new frontend user connects.
     Ends any existing session for this Nest socket, creates a brand-new one
-    (in 'initial_collecting_name' state), and emits the greeting + audio.
+    and emits the greeting.
     """
     logger.info(f"🔄 new_session requested by {sid}")
 
@@ -555,15 +276,10 @@ async def new_session(sid, data):
             'response': initial_message,
             'message': initial_message,
             'type': 'initial_greeting',
-            'show_chatbox': True,
-            'current_field': 'name',
             'session_id': session_id
         }, room=sid)
 
         logger.info(f"✅ new_session created: {session_id[:8]}... for sid {sid}")
-
-        # Stream the greeting audio to the frontend via Nest
-        await stream_audio_to_client(sid, initial_message)
 
     except Exception as e:
         logger.error(f"Error in new_session for {sid}: {e}")
@@ -608,13 +324,29 @@ async def text_only_query(sid, data):
         
         logger.info(f"✅ Text-only response for {sid}: {response[:50]}...")
         
-        # Send ONLY text response (no audio)
+        # Check contact form state
+        form_info = get_contact_form_info(session_id, chatbot)
+        is_contact = form_info is not None
+        
+        # Send text response
         await sio.emit('text_response', {
             'response': response,
             'message': response,
             'original_query': query_text,
-            'type': 'text_only'
+            'type': 'text_only',
+            'is_contact_request': is_contact,
+            'contact_form_state': form_info['contact_form_state'] if form_info else 'idle',
+            'current_field': form_info.get('current_field') if form_info else None,
         }, room=sid)
+        
+        # Emit dedicated contact_request event when inside the scheduling/contact flow
+        if is_contact:
+            await sio.emit('contact_request', {
+                'contact_form_state': form_info['contact_form_state'],
+                'current_field': form_info.get('current_field'),
+                'message': response,
+            }, room=sid)
+            logger.info(f"📋 Emitted contact_request for {sid}: state={form_info['contact_form_state']}")
         
     except Exception as e:
         logger.error(f"Error handling text-only query for {sid}: {e}")
@@ -684,19 +416,17 @@ async def text_query(sid, data):
                 
                 # ✨ CHECK FOR SPECULATIVE CACHE FIRST ✨
                 speculative_cache = clients[sid].get('speculative_cache')
-                cached_audio = None  # Track if we have cached audio
                 
                 logger.info(f"📦 Cache check: {'Found' if speculative_cache else 'None'}")
                 
                 if speculative_cache:
                     cached_text = speculative_cache['partial_text']
                     cached_result = speculative_cache['result']
-                    cached_audio_bytes = speculative_cache.get('audio_bytes')  # 🚀 NEW!
                     cache_age = time.time() - speculative_cache['timestamp']
                     speculation_complete_time = speculative_cache['timestamp']
                     
-                    # 🚀 CRITICAL METRIC: Did speculation finish BEFORE user stopped speaking?
-                    user_stop_time = time.time()  # When text_query was received
+                    # CRITICAL METRIC: Did speculation finish BEFORE user stopped speaking?
+                    user_stop_time = time.time()
                     time_delta = user_stop_time - speculation_complete_time
                     
                     if time_delta > 0:
@@ -704,7 +434,7 @@ async def text_query(sid, data):
                     else:
                         logger.info(f"⏰ SPECULATION LATE! Completed {abs(time_delta):.2f}s AFTER user stopped speaking")
                     
-                    logger.info(f"📦 Cache contents: interim='{cached_text}', has_audio={bool(cached_audio_bytes)}, age={cache_age:.2f}s")
+                    logger.info(f"📦 Cache contents: interim='{cached_text}', age={cache_age:.2f}s")
                     
                     # Check if cached speculation is still relevant
                     # Use fuzzy matching: if final query contains 70%+ of cached text
@@ -716,12 +446,6 @@ async def text_query(sid, data):
                         logger.info(f"🎯 CACHE HIT! Using speculative result (similarity: {similarity:.2%}, age: {cache_age:.2f}s)")
                         logger.info(f"   Cached: '{cached_text}'")
                         logger.info(f"   Final:  '{query_text}'")
-                        
-                        if cached_audio_bytes:
-                            logger.info(f"🎵 CACHED AUDIO AVAILABLE! ({len(cached_audio_bytes)} bytes) - INSTANT PLAYBACK!")
-                            cached_audio = cached_audio_bytes
-                        else:
-                            logger.warning(f"⚠️ Cache hit but NO AUDIO! Only text was cached.")
                         
                         result = cached_result
                         process_time = 0.001  # Nearly instant!
@@ -757,7 +481,6 @@ async def text_query(sid, data):
                 
                 response = result.get('response', '')
                 intent = result.get('intent', '')
-                timing_info = result.get('timing', {})
                 
                 # Check if interrupted during processing
                 if active_responses[sid]['interrupted']:
@@ -766,61 +489,32 @@ async def text_query(sid, data):
                 
                 logger.info(f"✅ [{sid[:8]}] Parallel processing: {process_time:.2f}s (Intent: {intent})")
                 
-                # Get contact form state to determine chatbox visibility
-                form_state = chatbot.session_manager.get_contact_form_state(session_id)
+                # Check contact form state — emit a separate contact_request
+                # event when the user is inside the contact/scheduling flow.
+                form_info = get_contact_form_info(session_id, chatbot)
+                is_contact = form_info is not None
                 
-                # Determine if chatbox should be visible
-                # Show chatbox when collecting initial user details or contact information
-                show_chatbox = form_state in [
-                    'initial_collecting_name',
-                    'initial_collecting_email',
-                    'initial_collecting_phone',
-                    'asking_consent',
-                    'collecting_name',
-                    'collecting_email',
-                    'collecting_phone',
-                    'collecting_datetime',
-                    'collecting_timezone'
-                ]
-                
-                # Determine current field being collected
-                current_field = None
-                if form_state in ['collecting_name', 'initial_collecting_name']:
-                    current_field = 'name'
-                elif form_state in ['collecting_email', 'initial_collecting_email']:
-                    current_field = 'email'
-                elif form_state in ['collecting_phone', 'initial_collecting_phone']:
-                    current_field = 'phone'
-                elif form_state == 'collecting_datetime':
-                    current_field = 'datetime'
-                elif form_state == 'collecting_timezone':
-                    current_field = 'timezone'
-                
-                # Send text response with chatbox visibility flag
+                # Send text response (always — Nest forwards to frontend for TTS)
                 await sio.emit('text_response', {
                     'message': response,
                     'original_query': query_text,
                     'type': 'response',
-                    'show_chatbox': show_chatbox,  # Flag for frontend
-                    'contact_form_state': form_state,  # For debugging
-                    'current_field': current_field  # Which field is being collected
+                    'is_contact_request': is_contact,
+                    'contact_form_state': form_info['contact_form_state'] if form_info else 'idle',
+                    'current_field': form_info.get('current_field') if form_info else None,
                 }, room=sid)
                 
+                # If the user is in an active form state, also emit a dedicated
+                # contact_request event so Nest can open the form overlay.
+                if is_contact:
+                    await sio.emit('contact_request', {
+                        'contact_form_state': form_info['contact_form_state'],
+                        'current_field': form_info.get('current_field'),
+                        'message': response,
+                    }, room=sid)
+                    logger.info(f"📋 Emitted contact_request for {sid}: state={form_info['contact_form_state']}, field={form_info.get('current_field')}")
+                
                 logger.info(f"📤 Sent text to client {sid}: {response[:50]}...")
-                
-                # Check again before audio streaming
-                if active_responses[sid]['interrupted']:
-                    logger.info(f"⚠️ Response interrupted before audio for {sid}")
-                    return
-                
-                # 🚀 Generate and stream audio response
-                # If we have cached audio, stream it instantly!
-                if cached_audio:
-                    logger.info(f"🎵 Streaming CACHED audio ({len(cached_audio)} bytes) - INSTANT PLAYBACK!")
-                    await stream_cached_audio_to_client(sid, cached_audio)
-                else:
-                    # Generate fresh audio
-                    await stream_audio_to_client(sid, response)
                 
             except asyncio.CancelledError:
                 logger.info(f"⚠️ Response task cancelled for {sid}")
@@ -980,13 +674,12 @@ async def interim_speech(sid, data):
         
         logger.info(f"🔮 SPECULATION START: '{partial_text}' (while user still speaking)")
         
-        # Run full speculative execution in background task
+        # Run speculative text execution in background task
         async def speculate():
             try:
-                # 🚀 TRULY PARALLEL: Start both text and audio generation simultaneously
                 rag_start = time.time()
                 
-                # Step 1: Start getting text response (RAG + Intent + Response)
+                # Get text response (RAG + Intent + Response)
                 result = await chatbot.process_interim_async(partial_text, session_id)
                 
                 rag_time = time.time() - rag_start
@@ -996,49 +689,26 @@ async def interim_speech(sid, data):
                     
                     logger.info(f"✅ Text response ready in {rag_time:.2f}s: '{response_text[:50]}...'")
                     
-                    # Step 2: 🔥 START AUDIO GENERATION IMMEDIATELY (in parallel with any remaining work)
-                    audio_start = time.time()
-                    logger.info(f"🎵 Starting PARALLEL audio generation...")
-                    
-                    # Generate audio in parallel using asyncio.gather or create_task
-                    # This ensures we start audio generation immediately without waiting
-                    audio_bytes = b''
-                    
-                    # Collect all audio chunks ASAP
-                    async for audio_chunk in tts_handler.text_to_speech_stream(response_text):
-                        audio_bytes += audio_chunk
-                    
-                    audio_time = time.time() - audio_start
-                    
-                    logger.info(f"🎵 Audio generated: {len(audio_bytes)} bytes in {audio_time:.2f}s")
-                    
-                    # Step 3: Cache BOTH text response AND audio
+                    # Cache text response for instant delivery
                     cache_timestamp = time.time()
                     clients[sid]['speculative_cache'] = {
                         'partial_text': partial_text,
                         'result': result,
-                        'audio_bytes': audio_bytes,  # 🚀 Pre-generated audio
                         'timestamp': cache_timestamp,
-                        'audio_generation_time': audio_time,
                         'rag_time': rag_time
                     }
                     
-                    total_time = rag_time + audio_time
-                    
-                    logger.info(f"✅ SPECULATION COMPLETE: Text + Audio ready for '{partial_text}' "
-                              f"(total: {total_time:.2f}s = RAG {rag_time:.2f}s + Audio {audio_time:.2f}s)")
+                    logger.info(f"✅ SPECULATION COMPLETE: Text ready for '{partial_text}' "
+                              f"(total: {rag_time:.2f}s)")
                     logger.info(f"💾 Cache saved at {cache_timestamp:.2f} (TTL: 5s)")
                     
-                    # Notify client that response is pre-computed (optional)
+                    # Notify client that response is pre-computed
                     await sio.emit('speculative_ready', {
                         'partial_text': partial_text,
                         'intent': result.get('intent', 'unknown'),
                         'ready': True,
-                        'has_audio': True,  # 🚀 Audio pre-generated
                         'timings': {
-                            'rag': rag_time,
-                            'audio': audio_time,
-                            'total': total_time
+                            'rag': rag_time
                         }
                     }, room=sid)
                 
@@ -1055,213 +725,11 @@ async def interim_speech(sid, data):
         logger.error(f"Interim processing error for {sid}: {e}")
 
 
-@sio.event
-async def change_voice(sid, data):
-    """Handle voice change request from client."""
-    try:
-        if sid not in clients:
-            await sio.emit('error', {
-                'message': 'Session not found'
-            }, room=sid)
-            return
-        
-        # Extract voice ID
-        if isinstance(data, dict):
-            voice_id = data.get('voice_id', '') or data.get('voiceId', '')
-        else:
-            voice_id = str(data)
-        
-        if not voice_id:
-            await sio.emit('error', {
-                'message': 'No voice ID provided'
-            }, room=sid)
-            return
-        
-        logger.info(f"🎙️ Client {sid} requesting voice change to: {voice_id}")
-        
-        # Change the voice
-        success = tts_handler.set_voice(voice_id)
-        
-        if success:
-            await sio.emit('voice_changed', {
-                'voice_id': voice_id,
-                'message': f'Voice changed to {voice_id}'
-            }, room=sid)
-            logger.info(f"✅ Voice changed to {voice_id} for client {sid}")
-        else:
-            await sio.emit('error', {
-                'message': f'Invalid voice ID: {voice_id}'
-            }, room=sid)
-            
-    except Exception as e:
-        logger.error(f"Error changing voice for {sid}: {e}")
-        await sio.emit('error', {
-            'message': str(e)
-        }, room=sid)
-
-
-@sio.event
-async def get_voices(sid):
-    """Send available voices to client."""
-    try:
-        voices = tts_handler.get_available_voices()
-        await sio.emit('available_voices', {
-            'voices': voices
-        }, room=sid)
-        logger.info(f"📋 Sent available voices to client {sid}")
-    except Exception as e:
-        logger.error(f"Error sending voices to {sid}: {e}")
-        await sio.emit('error', {
-            'message': str(e)
-        }, room=sid)
-
-
-async def stream_audio_to_client(sid: str, text: str):
-    """
-    Generate audio from text and stream it to the client.
-    Supports interruption - stops streaming if client sends new query.
-    
-    Args:
-        sid: Client session ID
-        text: Text to convert to audio
-    """
-    try:
-        logger.info(f"🔊 Generating audio for client {sid}")
-        
-        # Signal start of audio stream
-        await sio.emit('audio_start', {
-            'message': 'Starting audio stream...',
-            'text_length': len(text)
-        }, room=sid)
-        
-        # Generate and stream audio chunks
-        chunk_count = 0
-        async for audio_chunk in tts_handler.text_to_speech_stream(text):
-            # Check for interruption before sending each chunk
-            if sid in active_responses and active_responses[sid]['interrupted']:
-                logger.info(f"⚠️ Audio streaming interrupted for client {sid} at chunk {chunk_count}")
-                await sio.emit('audio_interrupted', {
-                    'message': 'Audio playback interrupted',
-                    'chunks_sent': chunk_count
-                }, room=sid)
-                return
-            
-            if audio_chunk:
-                # Encode audio chunk as base64 for transmission
-                audio_b64 = base64.b64encode(audio_chunk).decode('utf-8')
-                
-                await sio.emit('audio_chunk', {
-                    'data': audio_b64,
-                    'chunk_id': chunk_count,
-                    'format': 'mp3'  # MP3 format
-                }, room=sid)
-                
-                chunk_count += 1
-        
-        # Only send completion if not interrupted
-        if sid in active_responses and not active_responses[sid]['interrupted']:
-            # Signal end of audio stream
-            await sio.emit('audio_end', {
-                'message': 'Audio stream completed',
-                'total_chunks': chunk_count
-            }, room=sid)
-            
-            logger.info(f"🎵 Audio streaming completed for client {sid} ({chunk_count} chunks)")
-        
-    except asyncio.CancelledError:
-        logger.info(f"⚠️ Audio streaming cancelled for client {sid}")
-        await sio.emit('audio_interrupted', {
-            'message': 'Audio playback cancelled'
-        }, room=sid)
-        raise
-    except Exception as e:
-        logger.error(f"Error streaming audio to client {sid}: {e}")
-        await sio.emit('error', {
-            'message': f'Audio streaming error: {str(e)}'
-        }, room=sid)
-
-
-async def stream_cached_audio_to_client(sid: str, audio_bytes: bytes):
-    """
-    Stream pre-generated (cached) audio to the client.
-    🚀 INSTANT PLAYBACK - No TTS generation delay!
-    
-    Args:
-        sid: Client session ID
-        audio_bytes: Complete MP3 audio as bytes (already generated)
-    """
-    try:
-        logger.info(f"⚡ Streaming CACHED audio for client {sid} ({len(audio_bytes)} bytes)")
-        
-        # Signal start of audio stream
-        await sio.emit('audio_start', {
-            'message': 'Starting audio stream (cached)...',
-            'cached': True,  # Flag that this is instant cached audio
-            'audio_size': len(audio_bytes)
-        }, room=sid)
-        
-        # Stream audio in chunks (same chunk size as regular streaming for consistency)
-        chunk_size = 1024  # 1KB chunks
-        chunk_count = 0
-        offset = 0
-        
-        while offset < len(audio_bytes):
-            # Check for interruption before sending each chunk
-            if sid in active_responses and active_responses[sid]['interrupted']:
-                logger.info(f"⚠️ Cached audio streaming interrupted for client {sid} at chunk {chunk_count}")
-                await sio.emit('audio_interrupted', {
-                    'message': 'Audio playback interrupted',
-                    'chunks_sent': chunk_count,
-                    'cached': True
-                }, room=sid)
-                return
-            
-            # Extract chunk
-            audio_chunk = audio_bytes[offset:offset + chunk_size]
-            
-            if audio_chunk:
-                # Encode audio chunk as base64 for transmission
-                audio_b64 = base64.b64encode(audio_chunk).decode('utf-8')
-                
-                await sio.emit('audio_chunk', {
-                    'data': audio_b64,
-                    'chunk_id': chunk_count,
-                    'format': 'mp3',
-                    'cached': True  # Flag that this is cached
-                }, room=sid)
-                
-                chunk_count += 1
-                offset += chunk_size
-        
-        # Only send completion if not interrupted
-        if sid in active_responses and not active_responses[sid]['interrupted']:
-            # Signal end of audio stream
-            await sio.emit('audio_end', {
-                'message': 'Audio stream completed (cached)',
-                'total_chunks': chunk_count,
-                'cached': True
-            }, room=sid)
-            
-            logger.info(f"⚡ INSTANT cached audio streaming completed for client {sid} ({chunk_count} chunks)")
-        
-    except asyncio.CancelledError:
-        logger.info(f"⚠️ Cached audio streaming cancelled for client {sid}")
-        await sio.emit('audio_interrupted', {
-            'message': 'Audio playback cancelled',
-            'cached': True
-        }, room=sid)
-        raise
-    except Exception as e:
-        logger.error(f"Error streaming cached audio to client {sid}: {e}")
-        await sio.emit('error', {
-            'message': f'Cached audio streaming error: {str(e)}'
-        }, room=sid)
-
 
 # Health check endpoint
 async def health(request):
     """Health check endpoint."""
-    return web.Response(text='Text-to-Voice Socket.IO Server Running')
+    return web.Response(text='Text-Only Socket.IO Server Running')
 
 # Serve the HTML frontend
 async def serve_frontend(request):
@@ -1311,10 +779,10 @@ def check_environment():
 
 
 def main(host='0.0.0.0', port=8080):
-    """Start the Text-to-Voice Socket.IO server."""
-    logger.info(f"🚀 Starting Text-to-Voice Socket.IO Server on {host}:{port}")
+    """Start the Text-Only Socket.IO server."""
+    logger.info(f"🚀 Starting Text-Only Socket.IO Server on {host}:{port}")
     logger.info("💬 Each client gets their own session")
-    logger.info("🔊 Audio streams in real-time to browser")
+    logger.info("� Text-only responses (no audio generation)")
     logger.info("🌐 CORS enabled for frontend integration")
     logger.info("-" * 50)
     

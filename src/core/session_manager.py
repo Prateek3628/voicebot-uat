@@ -708,7 +708,7 @@ class SessionManager:
         if not self.redis_available:
             # Store in memory
             self.memory_sessions[session_id] = session_data
-            self.memory_contact_states[session_id] = "initial_collecting_name"
+            self.memory_contact_states[session_id] = "idle"
             self.memory_history[session_id] = []
             logger.info(f"Created new session in memory: {session_id}")
             return session_id
@@ -721,8 +721,8 @@ class SessionManager:
                 json.dumps(session_data)
             )
             
-            # Initialize contact form state to collect name first
-            self.set_contact_form_state(session_id, "initial_collecting_name")
+            # Initialize contact form state to idle (skip name/email/phone collection)
+            self.set_contact_form_state(session_id, "idle")
             
             logger.info(f"Created new session: {session_id}")
             return session_id
